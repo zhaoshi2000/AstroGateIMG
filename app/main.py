@@ -36,6 +36,7 @@ from app.community_media import MAX_POST_BYTES, MAX_POST_IMAGES, MAX_UPLOAD_BYTE
 from app.upstream_admin import project_accounts
 from app.gateway_bridge import create_gateway_router
 from app.admin_api import GenerationAdmission, create_admin_api_router, initialize_admin_api_database
+from app.image_management import management_router, save_references
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 STATIC_DIR = ROOT_DIR / "app" / "static"
@@ -106,6 +107,7 @@ class Settings:
     payment_api_base: str = "https://pay.1kexiu.xyz"
     payment_pid: str = ""
     payment_key: str = ""
+    image_admin_service_token: str = ""
 
     @classmethod
     def from_environment(cls) -> "Settings":
@@ -133,6 +135,7 @@ class Settings:
             payment_api_base=os.getenv("ASTROGATE_PAYMENT_API_BASE", "https://pay.1kexiu.xyz").strip().rstrip("/"),
             payment_pid=os.getenv("ASTROGATE_PAYMENT_PID", "").strip(),
             payment_key=os.getenv("ASTROGATE_PAYMENT_KEY", "").strip(),
+            image_admin_service_token=os.getenv("ASTROGATE_IMAGE_ADMIN_SERVICE_TOKEN", "").strip(),
         )
 
 
@@ -416,7 +419,8 @@ def initialize_database(path: Path, settings: Settings) -> None:
         migrations = {
             "users": {"credits": "INTEGER NOT NULL DEFAULT 0", "is_admin": "INTEGER NOT NULL DEFAULT 0", "email": "TEXT COLLATE NOCASE", "email_verified_at": "TEXT"},
             "image_history": {"mode": "TEXT NOT NULL DEFAULT 'text-to-image'", "reference_count": "INTEGER NOT NULL DEFAULT 0", "credits_cost": "INTEGER NOT NULL DEFAULT 0", "resolution": "TEXT NOT NULL DEFAULT 'original'", "output_size": "TEXT", "source_size": "TEXT"},
-            "generation_jobs": {"credits_cost": "INTEGER NOT NULL DEFAULT 1", "prompt": "TEXT"},
+            "generation_jobs": {"credits_cost": "INTEGER NOT NULL DEFAULT 1", "prompt": "TEXT", "source": "TEXT",
+                                "api_key_id": "TEXT", "model": "TEXT", "finished_at": "TEXT", "reference_count": "INTEGER"},
         }
         for table, fields in migrations.items():
             columns = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
@@ -440,7 +444,7 @@ def initialize_database(path: Path, settings: Settings) -> None:
                 db.execute("UPDATE users SET credits = credits + ? WHERE id = ?", (cost, job["user_id"]))
                 ledger_entry(db, job["user_id"], cost, "refund", "服务重启，积分已退回", f"refund:{job['id']}")
             message = "服务重启，积分已退回" if cost else "服务重启，生成中断"
-            db.execute("UPDATE generation_jobs SET status = 'failed', error_message = ? WHERE id = ?", (message, job["id"]))
+            db.execute("UPDATE generation_jobs SET status = 'failed', error_message = ?, finished_at = ? WHERE id = ?", (message, now_iso(), job["id"]))
 
 
 def public_user(row) -> dict[str, Any]:
@@ -1345,7 +1349,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 (image_dir / f"{item_id}.{extension}").unlink(missing_ok=True)
         return {"ok": True}
 
-    def reserve(user_id: int, key: str, fingerprint: str, credits_cost: int, model: str, available: bool, prompt: str):
+    def reserve(user_id: int, key: str, fingerprint: str, credits_cost: int, model: str, available: bool, prompt: str,
+                source, api_key_id, reference_count):
         with database_connection(database_path) as db:
             db.execute("BEGIN IMMEDIATE")
             previous = db.execute("SELECT * FROM generation_jobs WHERE user_id = ? AND request_key = ?", (user_id, key)).fetchone()
@@ -1364,7 +1369,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 if not db.execute("UPDATE users SET credits = credits - ? WHERE id = ? AND credits >= ?", (credits_cost, user_id, credits_cost)).rowcount:
                     raise HTTPException(402, f"积分不足，请先兑换充值；当前模型每张图片需要 {credits_cost} 积分")
                 ledger_entry(db, user_id, -credits_cost, "generation", f"生成图片 · {model} · 1 张", f"generation:{job_id}")
-            db.execute("INSERT INTO generation_jobs (id, user_id, request_key, fingerprint, status, created_at, credits_cost, prompt) VALUES (?, ?, ?, ?, 'pending', ?, ?, ?)", (job_id, user_id, key, fingerprint, now_iso(), credits_cost, prompt))
+            db.execute("""INSERT INTO generation_jobs (id,user_id,request_key,fingerprint,status,created_at,
+                       credits_cost,prompt,source,api_key_id,model,reference_count) VALUES (?,?,?,?,'pending',?,?,?,?,?,?,?)""",
+                       (job_id, user_id, key, fingerprint, now_iso(), credits_cost, prompt, source, api_key_id, model, reference_count))
             return job_id, None
 
     def refund(job_id: str, message: str):
@@ -1375,9 +1382,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 if job["credits_cost"]:
                     db.execute("UPDATE users SET credits = credits + ? WHERE id = ?", (job["credits_cost"], job["user_id"]))
                     ledger_entry(db, job["user_id"], job["credits_cost"], "refund", "生成失败，积分已退回", f"refund:{job_id}")
-                db.execute("UPDATE generation_jobs SET status = 'failed', error_message = ? WHERE id = ?", (message[:500], job_id))
+                db.execute("UPDATE generation_jobs SET status = 'failed', error_message = ?, finished_at = ? WHERE id = ?", (message[:500], now_iso(), job_id))
 
-    async def run_generation(body, references, user, request_key, *, credit_exempt=False):
+    async def run_generation(body, references, user, request_key, *, credit_exempt=False, source="web", api_key_id=None):
         if not config.upstream_url or not config.upstream_api_key:
             raise HTTPException(503, "图片服务暂未配置")
         models = {item["id"]: item for item in await image_model_items()}
@@ -1398,11 +1405,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,120}", key):
             raise HTTPException(400, "请求编号无效")
         fingerprint = hash_token(json.dumps(payload, sort_keys=True))
-        job_id, previous = reserve(user["id"], key, fingerprint, credits_cost, body.model, selected_model["available"], body.prompt)
+        job_id, previous = reserve(user["id"], key, fingerprint, credits_cost, body.model, selected_model["available"],
+                                   body.prompt, source, api_key_id, len(decoded))
         if previous:
             return {"item": previous, "credits": current_balance(user["id"])}
         output_path = None
         try:
+            if decoded:
+                await run_in_threadpool(save_references, config.data_dir / "audit-references", job_id, decoded)
             async with httpx.AsyncClient(timeout=httpx.Timeout(IMAGE_UPSTREAM_TIMEOUT_SECONDS, connect=15), transport=config.upstream_transport, trust_env=False) as client:
                 result = await client.post(f"{config.upstream_url}/v1/images/{'edits' if references else 'generations'}", headers={"Authorization": f"Bearer {config.upstream_api_key}"}, json=payload)
                 if result.is_error:
@@ -1440,7 +1450,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             with database_connection(database_path) as db:
                 db.execute("INSERT INTO image_history (id, user_id, prompt, model, size, quality, resolution, output_size, source_size, mode, reference_count, credits_cost, image_src, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                            (job_id, user["id"], body.prompt, body.model, body.size, body.quality, body.resolution, output_size, source_size, mode, len(references), credits_cost, item["image_src"], "succeeded", item["created_at"]))
-                db.execute("UPDATE generation_jobs SET status = 'succeeded' WHERE id = ?", (job_id,))
+                db.execute("UPDATE generation_jobs SET status = 'succeeded', finished_at = ? WHERE id = ?", (item["created_at"], job_id))
             return {"item": item, "credits": current_balance(user["id"])}
         except BaseException as exc:
             refund(job_id, str(exc))
@@ -1484,6 +1494,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         admission=admin_generation_admission,
     ))
 
+    app.include_router(management_router(
+        config=config, database=lambda: database_connection(database_path), now_iso=now_iso,
+        hash_token=hash_token, upstream_accounts=upstream_accounts, refresh=upstream_refresh,
+        refresh_progress=upstream_refresh_progress, upstream_request=upstream_admin_request,
+        models=IMAGE_MODELS, edit_model=ImageEditRequest, admission=admin_generation_admission,
+        generate=run_generation, failure_reason=generation_failure_reason, result_file=admin_image_file,
+    ))
     return app
 
 

@@ -13,6 +13,7 @@ ROOT = Path('/opt/astrogate-img')
 BEIJING = timezone(timedelta(hours=8))
 IMAGE_NAME = re.compile(r'[0-9a-f]{24}\.(?:png|jpg|webp)')
 ASSET_NAME = re.compile(r'[0-9a-f]{48}\.(?:png|jpg|webp)')
+REFERENCE_NAME = re.compile(r'[0-9a-f]{24}-[0-7]\.(?:png|jpg|webp)')
 
 
 def month_cutoff(now):
@@ -32,7 +33,7 @@ def prune(root, cutoff, apply=False):
         expired = {row[0] for row in db.execute('SELECT id FROM image_history WHERE ' + predicate, args)}
         known = {row[0] for row in db.execute('SELECT id FROM image_history')}
         files = []
-        for folder, pattern in [('images', IMAGE_NAME), ('gateway-assets', ASSET_NAME)]:
+        for folder, pattern in [('images', IMAGE_NAME), ('gateway-assets', ASSET_NAME), ('audit-references', REFERENCE_NAME)]:
             directory = data / folder
             if directory.is_symlink():
                 raise ValueError('Unexpected symbolic link in image storage')

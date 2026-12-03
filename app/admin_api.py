@@ -21,6 +21,7 @@ KEY_COLUMNS = 'id, name, prefix, max_concurrency, credit_exempt, created_at, las
 class KeyCreation(BaseModel):
     name: str = Field(min_length=1, max_length=80)
     max_concurrency: int = Field(default=3, ge=1, le=MAX_ADMIN_CONCURRENCY)
+    credit_exempt: bool = False
 
     @field_validator('name')
     @classmethod
@@ -116,17 +117,8 @@ def create_admin_api_router(*, database_path, image_dir, database_connection, ha
 
     @router.post('/api/admin/api-keys', status_code=201)
     def create_key(body: KeyCreation, user=Depends(admin_user)):
-        token = 'agimg_' + secrets.token_urlsafe(32)
-        item = {'id': secrets.token_hex(12), 'name': body.name, 'prefix': token[:13],
-                'max_concurrency': body.max_concurrency, 'credit_exempt': 0, 'created_at': now_iso(),
-                'last_used_at': None, 'revoked_at': None}
         with database_connection(database_path) as db:
-            db.execute('BEGIN IMMEDIATE')
-            if db.execute('SELECT COUNT(*) FROM admin_api_keys WHERE user_id = ? AND revoked_at IS NULL', (user['id'],)).fetchone()[0] >= 20:
-                raise HTTPException(400, '最多保留 20 个有效密钥，请先撤销不用的密钥')
-            db.execute('INSERT INTO admin_api_keys (id, user_id, key_hash, name, prefix, max_concurrency, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
-                       (item['id'], user['id'], hash_token(token), item['name'], item['prefix'], item['max_concurrency'], item['created_at']))
-        return {'key': token, 'item': item}
+            return issue_key(db, body, user['id'], hash_token, now_iso())
 
     @router.delete('/api/admin/api-keys/{key_id}')
     def revoke_key(key_id: str, user=Depends(admin_user)):
@@ -168,7 +160,8 @@ def create_admin_api_router(*, database_path, image_dir, database_connection, ha
     async def api_generate(body, images, principal, request, request_key):
         user = principal['user']
         with admission.slot(user['id'], principal['key']):
-            result = await run_generation(body, images, user, request_key, credit_exempt=bool(principal['key']['credit_exempt']))
+            result = await run_generation(body, images, user, request_key, credit_exempt=bool(principal['key']['credit_exempt']),
+                                          source='api', api_key_id=principal['key']['id'])
             item = result['item']
             if body.response_format == 'url':
                 data = {'url': str(request.url_for('admin_api_image_file', item_id=item['id']))}
@@ -204,3 +197,17 @@ def create_admin_api_router(*, database_path, image_dir, database_connection, ha
             return await run_generation(body, references(body), user, idempotency_key)
 
     return router
+
+
+def issue_key(db, body, owner, hash_token, created_at):
+    token = 'agimg_' + secrets.token_urlsafe(32)
+    item = {'id': secrets.token_hex(12), 'name': body.name, 'prefix': token[:13],
+            'max_concurrency': body.max_concurrency, 'credit_exempt': int(body.credit_exempt),
+            'created_at': created_at, 'last_used_at': None, 'revoked_at': None}
+    db.execute('BEGIN IMMEDIATE')
+    if db.execute('SELECT COUNT(*) FROM admin_api_keys WHERE user_id = ? AND revoked_at IS NULL', (owner,)).fetchone()[0] >= 20:
+        raise HTTPException(400, '最多保留 20 个有效密钥，请先撤销不用的密钥')
+    db.execute('''INSERT INTO admin_api_keys (id, user_id, key_hash, name, prefix, max_concurrency, credit_exempt, created_at)
+                  VALUES (:id, :owner, :digest, :name, :prefix, :max_concurrency, :credit_exempt, :created_at)''',
+               {**item, 'owner': owner, 'digest': hash_token(token)})
+    return {'key': token, 'item': item}
