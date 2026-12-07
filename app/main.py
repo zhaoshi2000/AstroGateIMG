@@ -20,6 +20,7 @@ import shutil
 import sqlite3
 from threading import Lock
 import time
+import uuid
 from typing import Annotated, Any, Callable, Literal
 from urllib.parse import parse_qsl, urlparse
 
@@ -1384,6 +1385,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     ledger_entry(db, job["user_id"], job["credits_cost"], "refund", "生成失败，积分已退回", f"refund:{job_id}")
                 db.execute("UPDATE generation_jobs SET status = 'failed', error_message = ?, finished_at = ? WHERE id = ?", (message[:500], now_iso(), job_id))
 
+    async def store_storyverse_object(job_id: str, output: bytes, extension: str):
+        storage_url = os.getenv("STORYVERSE_OSS_URL", "").rstrip("/")
+        storage_token = os.getenv("STORYVERSE_OSS_TOKEN", "")
+        if not storage_url:
+            return None
+        if storage_url != "http://127.0.0.1:9921" or len(storage_token) < 32:
+            raise HTTPException(503, "StoryVerse OSS 配置无效")
+        key = f"{uuid.uuid5(uuid.NAMESPACE_URL, 'astrogate-storyverse:' + job_id)}-0.{extension}"
+        content_type = {"png": "image/png", "jpg": "image/jpeg", "webp": "image/webp"}[extension]
+        digest = hashlib.sha256(output).hexdigest()
+        headers = {"Authorization": "Bearer " + storage_token}
+        async with httpx.AsyncClient(timeout=60, trust_env=False) as client:
+            response = await client.put(f"{storage_url}/v1/objects/{key}", headers={**headers, "Content-Type": content_type}, content=output)
+            if response.status_code not in (201, 409):
+                raise HTTPException(503, "StoryVerse OSS 写入失败")
+            check = await client.get(f"{storage_url}/v1/objects/{key}", headers=headers)
+            if check.status_code != 200 or check.headers.get("content-type", "").split(";", 1)[0] != content_type or len(check.content) != len(output) or hashlib.sha256(check.content).hexdigest() != digest:
+                raise HTTPException(503, "StoryVerse OSS 回读校验失败")
+        return {"object_key": key, "object_size": len(output), "object_sha256": digest}
+
     async def run_generation(body, references, user, request_key, *, credit_exempt=False, source="web", api_key_id=None):
         if not config.upstream_url or not config.upstream_api_key:
             raise HTTPException(503, "图片服务暂未配置")
@@ -1408,6 +1429,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         job_id, previous = reserve(user["id"], key, fingerprint, credits_cost, body.model, selected_model["available"],
                                    body.prompt, source, api_key_id, len(decoded))
         if previous:
+            if os.getenv("STORYVERSE_OSS_URL"):
+                extension = next((ext for ext in ("png", "jpg", "webp") if (image_dir / f"{job_id}.{ext}").is_file()), None)
+                if not extension:
+                    raise HTTPException(503, "已完成任务的图片文件暂不可读")
+                previous["object_key"] = f"{uuid.uuid5(uuid.NAMESPACE_URL, 'astrogate-storyverse:' + job_id)}-0.{extension}"
             return {"item": previous, "credits": current_balance(user["id"])}
         output_path = None
         try:
@@ -1445,8 +1471,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 raise HTTPException(502, exc.detail) from exc
             output_path = image_dir / f"{job_id}.{extension}"
             output_path.write_bytes(output)
+            object_info = await store_storyverse_object(job_id, output, extension)
             item = {"id": job_id, "prompt": body.prompt, "model": body.model, "size": body.size, "quality": body.quality,
                     "resolution": body.resolution, "output_size": output_size, "source_size": source_size, "mode": mode, "reference_count": len(references), "credits_cost": credits_cost, "image_src": f"/api/images/files/{job_id}", "status": "succeeded", "created_at": now_iso()}
+            if object_info:
+                item.update(object_info)
             with database_connection(database_path) as db:
                 db.execute("INSERT INTO image_history (id, user_id, prompt, model, size, quality, resolution, output_size, source_size, mode, reference_count, credits_cost, image_src, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                            (job_id, user["id"], body.prompt, body.model, body.size, body.quality, body.resolution, output_size, source_size, mode, len(references), credits_cost, item["image_src"], "succeeded", item["created_at"]))

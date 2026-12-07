@@ -18,9 +18,14 @@ def projection(snapshot):
     rows = json.loads(raw)
     if not isinstance(rows, list):
         raise ValueError('Expected a complete account list')
+    allowed = {value for value in os.getenv('ASTROGATE_ACCOUNT_ALLOW_IDS', '').split(',') if value}
+    excluded = {value for value in os.getenv('ASTROGATE_ACCOUNT_EXCLUDE_IDS', '').split(',') if value}
     accounts = []
     for row in rows:
         if row.get('astrogate_managed_by') == 'astrogate-gateway':
+            source_id = str(row['astrogate_source_id'])
+            if (allowed and source_id not in allowed) or source_id in excluded:
+                continue
             account = {'source_id': row['astrogate_source_id'], 'access_token': row['access_token']}
             for field in ('email', 'account_id', 'user_id', 'expires_at'):
                 if row.get(field):

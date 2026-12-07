@@ -1,0 +1,2 @@
+FROM astrogate-img-client:latest
+COPY --chown=app:app app /app/app

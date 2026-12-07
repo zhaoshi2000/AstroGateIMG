@@ -1,12 +1,15 @@
 """Administrator image API keys and bounded, shared generation admission."""
 
 import base64
+import os
 from contextlib import contextmanager
 from datetime import datetime
 import re
 import secrets
 from threading import Lock
 from typing import Annotated, Literal
+
+import httpx
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
@@ -145,8 +148,22 @@ def create_admin_api_router(*, database_path, image_dir, database_connection, ha
         raise HTTPException(404, '图片不存在')
 
     @router.get('/v1/images/files/{item_id}', name='admin_api_image_file')
-    def image_file(item_id: str, principal=Depends(api_principal)):
-        path = owned_image(item_id, principal['user']['id'])
+    async def image_file(item_id: str, principal=Depends(api_principal)):
+        try:
+            path = owned_image(item_id, principal['user']['id'])
+        except HTTPException as exc:
+            if exc.status_code != 404 or principal['key']['name'] != 'storyverse' or not os.getenv('STORYVERSE_WORKER_URL'):
+                raise
+            worker_url = os.environ['STORYVERSE_WORKER_URL'].rstrip('/')
+            worker_key = os.getenv('STORYVERSE_WORKER_KEY', '')
+            if worker_url != 'http://127.0.0.1:43931' or len(worker_key) < 49:
+                raise HTTPException(503, 'StoryVerse 工作节点配置无效')
+            async with httpx.AsyncClient(timeout=60, trust_env=False) as client:
+                response = await client.get(f'{worker_url}/v1/images/files/{item_id}', headers={'Authorization': 'Bearer ' + worker_key})
+            if response.status_code != 200:
+                raise HTTPException(404, '图片不存在')
+            from fastapi.responses import Response
+            return Response(response.content, media_type=response.headers.get('content-type', 'image/png'), headers={'Cache-Control': 'no-store'})
         return FileResponse(path, filename=path.name, content_disposition_type='inline', headers={'Cache-Control': 'no-store'})
 
     def references(body):
@@ -158,6 +175,27 @@ def create_admin_api_router(*, database_path, image_dir, database_connection, ha
         return images
 
     async def api_generate(body, images, principal, request, request_key):
+        if principal['key']['name'] == 'storyverse' and os.getenv('STORYVERSE_WORKER_URL'):
+            worker_url = os.environ['STORYVERSE_WORKER_URL'].rstrip('/')
+            worker_key = os.getenv('STORYVERSE_WORKER_KEY', '')
+            if worker_url != 'http://127.0.0.1:43931' or len(worker_key) < 49:
+                raise HTTPException(503, 'StoryVerse 工作节点配置无效')
+            route = 'edits' if images else 'generations'
+            headers = {'Authorization': 'Bearer ' + worker_key}
+            if request_key:
+                headers['Idempotency-Key'] = request_key
+            try:
+                async with httpx.AsyncClient(timeout=httpx.Timeout(960, connect=15), trust_env=False) as client:
+                    response = await client.post(f'{worker_url}/v1/images/{route}', json=body.model_dump(), headers=headers)
+                payload = response.json()
+            except (httpx.HTTPError, ValueError) as exc:
+                raise HTTPException(503, 'StoryVerse 工作节点暂时不可用，请用原请求编号查询或重试') from exc
+            if response.status_code != 200:
+                raise HTTPException(response.status_code if response.status_code in (400, 402, 409, 429, 503) else 502,
+                                    payload.get('detail', 'StoryVerse 图片请求失败') if isinstance(payload, dict) else 'StoryVerse 图片请求失败')
+            if body.response_format == 'url' and payload.get('data'):
+                payload['data'][0]['url'] = str(request.url_for('admin_api_image_file', item_id=payload['id']))
+            return payload
         user = principal['user']
         with admission.slot(user['id'], principal['key']):
             result = await run_generation(body, images, user, request_key, credit_exempt=bool(principal['key']['credit_exempt']),
@@ -169,6 +207,10 @@ def create_admin_api_router(*, database_path, image_dir, database_connection, ha
                 def read_encoded_image():
                     return base64.b64encode(owned_image(item['id'], user['id']).read_bytes()).decode('ascii')
                 data = {'b64_json': await run_in_threadpool(read_encoded_image)}
+            if item.get('object_key'):
+                data['object_key'] = item['object_key']
+                data['object_size'] = item.get('object_size')
+                data['object_sha256'] = item.get('object_sha256')
             return {'created': int(datetime.fromisoformat(item['created_at']).timestamp()), 'data': [data],
                     'id': item['id'], 'credits': result['credits'], 'credits_cost': item['credits_cost'],
                     'model': item['model'], 'size': item['size'], 'resolution': item['resolution'],
