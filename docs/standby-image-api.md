@@ -1,6 +1,6 @@
-# 82 服务器图片 API
+# AstroGate 图片 API（82 HTTPS 入口）
 
-API 基址为 `https://82.157.64.38:18448/v1`。在 [API 管理页](https://82.157.64.38:18448/admin/api) 创建图片 API 密钥。以下四个接口都使用请求头 `Authorization: Bearer <图片 API 密钥>`。完整请求和响应结构见 [OpenAPI](https://82.157.64.38:18448/openapi.json)。
+对外 API 基址为 `https://img.astrogate.online/v1`，保留原有 82 入口。在 [API 管理页](https://82.157.64.38:18448/admin/api) 创建图片 API 密钥。以下四个接口都使用请求头 `Authorization: Bearer <图片 API 密钥>`。管理页和 [OpenAPI](https://82.157.64.38:18448/openapi.json) 仍通过 82 的独立端口访问；域名入口仅开放图片 API 和健康检查。
 
 | 方法 | 路径（接在基址后） | 用途 |
 | --- | --- | --- |
@@ -16,7 +16,7 @@ API 基址为 `https://82.157.64.38:18448/v1`。在 [API 管理页](https://82.1
 把图片 API 密钥放入当前进程的环境变量 `ASTROGATE_IMG_KEY`。下面示例用同一把密钥生成和下载，在当前目录保存结果。
 
 ```powershell
-$base = 'https://82.157.64.38:18448/v1'
+$base = 'https://img.astrogate.online/v1'
 $key = $env:ASTROGATE_IMG_KEY
 if (-not $key) { throw '请先设置 ASTROGATE_IMG_KEY' }
 $headers = @{ Authorization = "Bearer $key" }
@@ -55,7 +55,7 @@ Invoke-WebRequest "$base/images/files/$($result.id)" -Headers @{ Authorization =
 
 | 参数 | 用法 |
 | --- | --- |
-| `model` | 标准档为 `gpt-image-2`，网页显示“GPT Image 2.5 · 标准”，每张 1 积分。其他档位请先查 `GET /models` 的 `available`。 |
+| `model` | 标准档的真实 ID 为 `gpt-image-2`，网页显示“GPT Image 2.5 · 标准”，每张 1 积分（¥0.10）。另有 `gpt-image-2.5-flare` 和 `gpt-image-2.5-sunburst`，各 5 积分；2026-12-11 在线查询时两者 `available=false`，调用前以 `GET /models` 为准。 |
 | `prompt` | 必填，1–4000 字符。 |
 | `size` | 默认 `1536x864`（16:9），另支持 `1024x1024`、`1024x1536`、`1536x1024`、`1280x960`、`960x1280`、`864x1536`、`1024x1280`、`1280x1024`、`1536x768`、`768x1536`、`1792x768`、`768x1792`。 |
 | `quality` | `low`、`medium`（默认）、`high`。 |
@@ -64,14 +64,16 @@ Invoke-WebRequest "$base/images/files/$($result.id)" -Headers @{ Authorization =
 | `response_format` | 默认 `b64_json`，响应在 `data[0].b64_json` 中返回图片。使用 `url` 时，下载 `data[0].url` 需要携带 Bearer 密钥。 |
 | `n` | 每次为 1。多张图发多个请求，并发受密钥设置及同一管理员合计 8 个任务的上限约束。 |
 
-每个新任务使用独立的 `Idempotency-Key`。连接中断时，先看 [82 机作品历史](https://82.157.64.38:18448/studio)，重试同一任务时使用相同的请求体、编号和服务器。两台服务器各自记录任务编号，跨站重试可能重复出图和计费。
+每个新任务使用独立的 `Idempotency-Key`（1–120 个字母、数字、`_`、`.`、`:` 或 `-`）。调用为同步等待：成功后直接返回任务 `id` 和图片数据，不另设公开任务轮询接口。连接中断时，先看 [82 机作品历史](https://82.157.64.38:18448/studio)，重试同一任务时使用相同请求体、编号和服务器。两台服务器各自记录任务编号，跨站重试可能重复出图和计费。
+
+成功响应包含 `id`、`created`、`model`、`size`、`resolution`、`output_size`、`credits_cost`、`credits` 和 `data[0]`。`response_format=url` 时 `data[0].url` 指向需同一密钥鉴权的 `/v1/images/files/{id}`；默认 `b64_json` 时图片在 `data[0].b64_json`。StoryVerse 专用调用身份由 82 转发给 50 执行，成功响应还包含 `data[0].object_key`、`object_size` 和 `object_sha256`，对象由 50 直接保存到机械盘 OSS。其他调用身份仍由 82 执行，不能假定有这些 OSS 字段。
 
 | HTTP 状态 | 处理 |
 | --- | --- |
 | 401 / 402 | 分别检查图片 API 密钥和该管理员的积分余额。 |
 | 409 | 检查已有任务及其结果；同一编号不能用于另一组参数。 |
 | 429 | 按 `Retry-After` 等待后重试。 |
-| 502 / 503 | 检查任务记录和模型可用状态，再决定是否重试。 |
+| 502 / 503 | 检查任务记录和模型可用状态；若请求超时或 50 暂时不可用，用原 `Idempotency-Key` 和相同请求体重试，避免重复生成。 |
 
 ## 图片保留时间
 
@@ -79,4 +81,4 @@ Invoke-WebRequest "$base/images/files/$($result.id)" -Headers @{ Authorization =
 
 ## 上游授权账号
 
-82 机约每两分钟从图片主机拉取快照，校验通过后，将主站托管账号的新增、凭据轮换及移除同步到 82 的生图服务。调用方只需自己的图片 API 密钥。主机断连期间，82 可继续使用本机仍有效且有额度的授权，新增与轮换会在同步链路恢复后更新。
+82 和 50 约每两分钟从主站拉取各自分配的授权快照。`storyverse` 身份走 50 的受保护通道，其余调用身份走 82；同一个上游账号只分配给一个执行节点，额度不能按节点相加。调用方只需自己的图片 API 密钥。同步中断期间，执行节点只能继续使用本机仍有效且有额度的授权。
