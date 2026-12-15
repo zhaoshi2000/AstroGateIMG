@@ -1,9 +1,9 @@
 [Unit]
-Description=Refresh AstroGate image proxy routes every 30 minutes
+Description=Refresh AstroGate image proxy routes every 2 minutes
 
 [Timer]
-OnActiveSec=30min
-OnUnitActiveSec=30min
+OnActiveSec=2min
+OnUnitActiveSec=2min
 Persistent=true
 Unit=astrogate-img-route-refresh.service
 
