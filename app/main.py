@@ -1435,8 +1435,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(413, "参考图总大小不能超过 50MB")
         mode = "image-to-image" if references else "text-to-image"
         target = export_dimensions(body.size, body.resolution)
-        upstream_size = f"{target[0]}x{target[1]}" if target else body.size
-        payload = {"prompt": body.prompt, "model": body.model, "size": upstream_size, "quality": body.quality, "n": 1, "response_format": "b64_json", "stream": False}
+        # The upstream accepts only the fixed sizes in ImageGenerationRequest.
+        # Resize the returned image locally for the selected export resolution.
+        payload = {"prompt": body.prompt, "model": body.model, "size": body.size, "quality": body.quality, "n": 1, "response_format": "b64_json", "stream": False}
         if references:
             payload["images"] = [item for item, _ in decoded]
         key = request_key or secrets.token_hex(16)
