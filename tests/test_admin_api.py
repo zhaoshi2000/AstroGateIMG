@@ -26,19 +26,28 @@ class AdminApiTests(unittest.IsolatedAsyncioTestCase):
         self.release.set()
         self.started = asyncio.Event()
         self.failing = False
+        self.primary_error = None
+        self.fallback_calls = []
 
         async def upstream(request):
             if request.method == 'GET':
                 return httpx.Response(200, json={'data': [{'id': 'gpt-image-2'}]})
+            if request.url.host == 'img.astrogate.online':
+                self.fallback_calls.append(request)
+                return httpx.Response(200, json={'data': [{'b64_json': PNG}]})
             self.calls.append(json.loads(request.content))
             self.started.set()
             await self.release.wait()
+            if self.primary_error:
+                return httpx.Response(502, json={'detail': self.primary_error})
             if self.failing:
                 return httpx.Response(503, json={'detail': 'upstream unavailable'})
             return httpx.Response(200, json={'data': [{'b64_json': PNG}]})
 
         app = create_app(Settings(Path(self.directory.name), 'https://upstream.example', 'upstream-secret', False,
-                                 httpx.MockTransport(upstream), 'operator', 'admin-password-123'))
+                                 httpx.MockTransport(upstream), 'operator', 'admin-password-123',
+                                 fallback_image_url='https://img.astrogate.online/v1',
+                                 fallback_image_api_key='backup-secret'))
         self.life = app.router.lifespan_context(app)
         await self.life.__aenter__()
         self.addAsyncCleanup(self.life.__aexit__, None, None, None)
@@ -115,6 +124,34 @@ class AdminApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(history[0]['image_src'], '/api/images/files/' + body['id'])
         self.assertEqual((await self.client.post('/v1/images/generations', headers=headers, json={'prompt': 'different'})).status_code, 409)
         self.assertEqual((await self.client.post('/v1/images/generations', headers=headers, json={'prompt': 'moon', 'n': 2})).status_code, 422)
+
+    async def test_fast_upstream_failure_uses_backup_and_preserves_one_local_job(self):
+        created = await self.key()
+        headers = {'Authorization': 'Bearer ' + created['key'], 'Idempotency-Key': 'backup-on-fast-failure'}
+        self.primary_error = 'The image generation request failed. Please try again later.'
+        result = await self.client.post('/v1/images/generations', headers=headers, json={'prompt': 'blue moon'})
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertEqual(result.json()['credits_cost'], 1)
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(len(self.fallback_calls), 1)
+        self.assertEqual(self.fallback_calls[0].headers['Authorization'], 'Bearer backup-secret')
+        self.assertTrue(self.fallback_calls[0].headers['Idempotency-Key'].startswith('primary-'))
+        self.assertEqual(self.counts(), (99, 1))
+        replay = await self.client.post('/v1/images/generations', headers=headers, json={'prompt': 'blue moon'})
+        self.assertEqual(replay.status_code, 200, replay.text)
+        self.assertEqual(replay.json()['id'], result.json()['id'])
+        self.assertEqual(len(self.fallback_calls), 1)
+
+    async def test_failed_request_key_returns_terminal_error(self):
+        created = await self.key()
+        headers = {'Authorization': 'Bearer ' + created['key'], 'Idempotency-Key': 'failed-once'}
+        self.failing = True
+        result = await self.client.post('/v1/images/generations', headers=headers, json={'prompt': 'blue moon'})
+        self.assertEqual(result.status_code, 502)
+        replay = await self.client.post('/v1/images/generations', headers=headers, json={'prompt': 'blue moon'})
+        self.assertEqual(replay.status_code, 422, replay.text)
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.counts(), (100, 1))
 
     async def test_credit_exemption_is_scoped_to_the_key_and_skips_wallet_entries(self):
         free, paid = await self.key(), await self.key()

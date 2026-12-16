@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -54,6 +55,7 @@ IMAGE_MODELS = (
     {"id": "gpt-image-2.5-sunburst", "label": "GPT Image 2.5 Sunburst", "credits_cost": 5, "price_rmb": "0.50"},
 )
 IMAGE_MODEL_BY_ID = {item["id"]: item for item in IMAGE_MODELS}
+image_logger = logging.getLogger("astrogate.image")
 PROMPT_TAGS = {
     "scene": ("云海古城", "樱花街道", "雨夜都市", "月光森林", "海边日落", "雪山晨曦", "星际港口", "水下宫殿", "沙漠绿洲", "空中花园", "未来地铁", "山间茶屋", "极光冰原", "雾中灯塔", "古风庭院", "森林小屋", "云端神殿", "海底遗迹", "雨后花园", "赛博街区"),
     "character": ("银发魔法师", "都市旅人", "花间少女", "机甲骑士", "猫耳店员", "森林精灵", "宇航员", "古风剑客", "赛博侦探", "海洋守护者", "龙族少年", "舞台歌手", "蒸汽工匠", "白袍学者", "未来赛车手", "童话公主", "夜行侠客", "机械人偶", "雪国旅者", "咖啡馆主"),
@@ -109,6 +111,8 @@ class Settings:
     payment_pid: str = ""
     payment_key: str = ""
     image_admin_service_token: str = ""
+    fallback_image_url: str = ""
+    fallback_image_api_key: str = ""
 
     @classmethod
     def from_environment(cls) -> "Settings":
@@ -137,6 +141,8 @@ class Settings:
             payment_pid=os.getenv("ASTROGATE_PAYMENT_PID", "").strip(),
             payment_key=os.getenv("ASTROGATE_PAYMENT_KEY", "").strip(),
             image_admin_service_token=os.getenv("ASTROGATE_IMAGE_ADMIN_SERVICE_TOKEN", "").strip(),
+            fallback_image_url=os.getenv("ASTROGATE_FALLBACK_IMAGE_URL", "").strip().rstrip("/"),
+            fallback_image_api_key=os.getenv("ASTROGATE_FALLBACK_IMAGE_API_KEY", "").strip(),
         )
 
 
@@ -462,6 +468,15 @@ def image_error_detail(payload: object) -> str:
     if isinstance(detail, dict):
         detail = detail.get("message") or detail.get("error") or "上游图片服务返回错误"
     return str(detail)[:500]
+
+
+def can_failover_image_error(status: int, detail: str, elapsed_seconds: float) -> bool:
+    """Retry only errors that confirm a quick failure before an image was returned."""
+    if elapsed_seconds > 30:
+        return False
+    if status in (500, 502, 503, 504) and detail == "The image generation request failed. Please try again later.":
+        return True
+    return status == 429 and "no available image quota" in detail.lower()
 
 
 def generation_failure_reason(message: str | None) -> str:
@@ -1362,6 +1377,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     item = db.execute("SELECT * FROM image_history WHERE id = ? AND user_id = ?", (previous["id"], user_id)).fetchone()
                     if item:
                         return previous["id"], dict(item)
+                if previous["status"] == "failed":
+                    raise HTTPException(422, "原任务已失败，请使用新的请求编号重试")
                 raise HTTPException(409, "该请求已提交，请查看图集或重新发起生成")
             if not available:
                 raise HTTPException(503, "当前图片节点尚未开放该模型，请选择其他模型")
@@ -1440,13 +1457,33 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if decoded:
                 await run_in_threadpool(save_references, config.data_dir / "audit-references", job_id, decoded)
             async with httpx.AsyncClient(timeout=httpx.Timeout(IMAGE_UPSTREAM_TIMEOUT_SECONDS, connect=15), transport=config.upstream_transport, trust_env=False) as client:
+                upstream_started = time.monotonic()
                 result = await client.post(f"{config.upstream_url}/v1/images/{'edits' if references else 'generations'}", headers={"Authorization": f"Bearer {config.upstream_api_key}"}, json=payload)
                 if result.is_error:
                     try:
                         message = image_error_detail(result.json())
                     except ValueError:
                         message = f"图片服务返回 HTTP {result.status_code}"
-                    raise HTTPException(429 if result.status_code == 429 else 502, message)
+                    if (config.fallback_image_url == "https://img.astrogate.online/v1" and config.fallback_image_api_key
+                            and can_failover_image_error(result.status_code, message, time.monotonic() - upstream_started)):
+                        image_logger.warning("image_failover_started job=%s primary_status=%s", job_id, result.status_code)
+                        try:
+                            async with httpx.AsyncClient(timeout=httpx.Timeout(300, connect=10), transport=config.upstream_transport, trust_env=False) as fallback_client:
+                                result = await fallback_client.post(
+                                    f"{config.fallback_image_url}/images/{'edits' if references else 'generations'}",
+                                    headers={"Authorization": f"Bearer {config.fallback_image_api_key}",
+                                             "Idempotency-Key": f"primary-{job_id}"}, json=payload)
+                        except httpx.HTTPError as exc:
+                            image_logger.warning("image_failover_failed job=%s error_type=%s", job_id, type(exc).__name__)
+                            raise HTTPException(503, "主备图片服务暂时不可用，请使用新请求编号稍后重试") from exc
+                        image_logger.warning("image_failover_finished job=%s backup_status=%s", job_id, result.status_code)
+                        if result.is_error:
+                            try:
+                                message = image_error_detail(result.json())
+                            except ValueError:
+                                message = f"备用图片服务返回 HTTP {result.status_code}"
+                    if result.is_error:
+                        raise HTTPException(429 if result.status_code == 429 else 502, message)
                 data = result.json()
                 items = data.get("data") if isinstance(data, dict) else None
                 first = items[0] if isinstance(items, list) and items and isinstance(items[0], dict) else {}
