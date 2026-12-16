@@ -1,0 +1,11 @@
+[Unit]
+Description=Refresh AstroGate standby image authorizations every two minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=2min
+AccuracySec=15s
+Unit=astrogate-img-standby-accounts.service
+
+[Install]
+WantedBy=timers.target

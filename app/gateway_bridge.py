@@ -7,11 +7,13 @@ import binascii
 import hashlib
 import io
 import json
+import os
 import re
 import secrets
 import sqlite3
 import time
 from contextlib import closing, contextmanager
+from datetime import datetime, timezone
 
 import httpx
 from fastapi import APIRouter, Header, HTTPException, Request
@@ -29,6 +31,18 @@ def create_gateway_router(config) -> APIRouter:
     lock = asyncio.Lock()
     assets = config.data_dir / "gateway-assets"
     status = {"running": False, "synced": 0, "skipped": 0, "removed": 0, "last_success": None}
+
+    def record_sync_result(result: str) -> None:
+        """Expose the last actual bridge execution to the operations console."""
+        path = config.data_dir / "image-admin-sync.json"
+        temporary = path.with_suffix(".json.next")
+        record = {"last_run_at": datetime.now(timezone.utc).isoformat(), "timer_active": None,
+                  "result": result, "error": None if result == "success" else "授权同步失败",
+                  "interval_seconds": 120}
+        config.data_dir.mkdir(parents=True, exist_ok=True)
+        temporary.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+        os.chmod(temporary, 0o644)
+        temporary.replace(path)
 
     @contextmanager
     def job_database():
@@ -362,7 +376,11 @@ def create_gateway_router(config) -> APIRouter:
                     if obsolete:
                         await upstream_json(http, "DELETE", "/api/accounts", {"tokens": obsolete}, limit=16 * 1024 * 1024)
                 status.update(synced=len(changed), skipped=len(desired) - len(changed), removed=len(obsolete), last_success=int(time.time()))
+                record_sync_result("success")
                 return {key: value for key, value in status.items() if key != "running"}
+            except Exception:
+                record_sync_result("failed")
+                raise
             finally:
                 status["running"] = False
 

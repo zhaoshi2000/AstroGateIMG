@@ -1,0 +1,12 @@
+[Unit]
+Description=Sync AstroGate image authorizations from 211 to 82
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/opt/astrogate-img/.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/bin/python3 /opt/astrogate-img/deploy/push_standby_accounts.py
+TimeoutStartSec=660
+
